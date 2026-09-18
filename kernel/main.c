@@ -1,14 +1,50 @@
-/*
- * lab1 初始骨架代码(自动生成): 系统启动与串口控制台输出。
- * 启动至此的前期初始化流程，需要由你在本实验中设计并实现。
- * 你需要实现: entry.S(start 前的 M 态准备可另置 start.c)、串口轮询输出、
- * 最小 printf。链接脚本 kernel.ld 带注释保留; 底层宏 riscv.h 完整保留。
- * 代码导读路线与设计引导问题详见《实验说明书(lab1)》。
- *
- * 两个环境注意事项(说明书 §2"环境前置条件"与附录 C, 动手前必读):
- *  1. start() 的 M→S 切换清单必须包含 PMP 配置(最简两行):
- *       w_pmpaddr0(0x3fffffffffffffull); w_pmpcfg0(0xf);
- *     否则在新版 QEMU 上 mret 进 S 态的第一条取指即触发 fault(全程无输出)。
- *  2. entry.S 里的陷阱向量标号前加 .balign 4(mtvec 要求 4 字节对齐,
- *     不满足时写入会被硬件静默丢弃)。
- */
+#include "course_sid.h"
+#include "defs.h"
+
+#ifdef LAB1_PRINTF_TEST
+static void
+printf_selftest(void)
+{
+  printf("zero: %d %u 0x%x %ld %lu 0x%lx\n", 0, 0U, 0U, 0L, 0UL, 0UL);
+  printf("int: %d %d %d %u 0x%x\n", -1, (-2147483647 - 1),
+         2147483647, 4294967295U, 4294967295U);
+  printf("long: %ld %ld %lu 0x%lx\n", (-9223372036854775807L - 1),
+         9223372036854775807L, 18446744073709551615UL,
+         18446744073709551615UL);
+  printf("text: [%s] [%s] %c %%\n", "", "hello", 'Z');
+  int count = printf("count: %d/%s/0x%x", -42, "ok", 0xabU);
+  printf(" -> %d\n", count);
+
+  // Two consecutive strings longer than the boot stack. No large buffer.
+  static const char long_string[] =
+#define BLOCK "0123456789abcdef"
+#define BLOCK256 BLOCK BLOCK BLOCK BLOCK BLOCK BLOCK BLOCK BLOCK \
+                 BLOCK BLOCK BLOCK BLOCK BLOCK BLOCK BLOCK BLOCK
+#define BLOCK4096 BLOCK256 BLOCK256 BLOCK256 BLOCK256 BLOCK256 BLOCK256 \
+                  BLOCK256 BLOCK256 BLOCK256 BLOCK256 BLOCK256 BLOCK256 \
+                  BLOCK256 BLOCK256 BLOCK256 BLOCK256
+    BLOCK4096 BLOCK4096 BLOCK4096 BLOCK4096;
+#undef BLOCK4096
+#undef BLOCK256
+#undef BLOCK
+  printf("long-text: %s%s\n", long_string, long_string);
+  printf("PRINTF_TEST_PASS\n");
+}
+#endif
+
+void
+main(void)
+{
+  uartinit();
+#ifdef LAB1_PRINTF_TEST
+  printf_selftest();
+#else
+  banner_begin();
+  printf("OSLAB1 sid=%lu mod97=0x%lx\n", (unsigned long)COURSE_SID,
+         (unsigned long)(COURSE_SID % 97));
+  banner_end();
+#endif
+  uartflush();
+  for (;;)
+    asm volatile("wfi");
+}

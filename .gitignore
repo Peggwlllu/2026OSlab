@@ -1,0 +1,4 @@
+/kernel/*.o
+/kernel/kernel
+/build/
+__pycache__/

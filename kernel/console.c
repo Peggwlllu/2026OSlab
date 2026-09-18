@@ -1,14 +1,85 @@
-/*
- * lab1 初始骨架代码(自动生成): 系统启动与串口控制台输出。
- * 启动至此的前期初始化流程，需要由你在本实验中设计并实现。
- * 你需要实现: entry.S(start 前的 M 态准备可另置 start.c)、串口轮询输出、
- * 最小 printf。链接脚本 kernel.ld 带注释保留; 底层宏 riscv.h 完整保留。
- * 代码导读路线与设计引导问题详见《实验说明书(lab1)》。
- *
- * 两个环境注意事项(说明书 §2"环境前置条件"与附录 C, 动手前必读):
- *  1. start() 的 M→S 切换清单必须包含 PMP 配置(最简两行):
- *       w_pmpaddr0(0x3fffffffffffffull); w_pmpcfg0(0xf);
- *     否则在新版 QEMU 上 mret 进 S 态的第一条取指即触发 fault(全程无输出)。
- *  2. entry.S 里的陷阱向量标号前加 .balign 4(mtvec 要求 4 字节对齐,
- *     不满足时写入会被硬件静默丢弃)。
- */
+#include "types.h"
+#include "memlayout.h"
+#include "course_sid.h"
+#include "defs.h"
+
+#define UART_REG(offset) (*(volatile uchar *)(UART0 + (offset)))
+#define THR 0
+#define IER 1
+#define FCR 2
+#define LCR 3
+#define LSR 5
+#define LSR_THRE (1 << 5)
+#define LSR_TEMT (1 << 6)
+#define THROTTLE_PERIOD (16 + COURSE_SID % 16)
+#define THROTTLE_NOPS 1000
+
+static unsigned int emitted;
+static int banner_active;
+static unsigned long checksum;
+
+void
+uartinit(void)
+{
+  UART_REG(LCR) = 0x03;  // DLAB=0; 8 data bits, no parity, 1 stop bit.
+  UART_REG(IER) = 0x00;  // Polling only: no UART interrupts.
+  UART_REG(LCR) = 0x80;  // DLAB=1: offsets 0 and 1 become divisor latches.
+  UART_REG(0) = 3;       // 38400 baud with the standard 1.8432 MHz clock.
+  UART_REG(1) = 0;
+  UART_REG(LCR) = 0x03;  // Restore THR/IER access and 8N1.
+  UART_REG(FCR) = 0x07;  // Enable FIFO and clear both queues.
+}
+
+void
+uartputc_sync(char c)
+{
+  while ((UART_REG(LSR) & LSR_THRE) == 0)
+    ;
+  UART_REG(THR) = (uchar)c;
+
+  // Count physical bytes, including protocol punctuation and checksum.
+  if (++emitted == THROTTLE_PERIOD) {
+    emitted = 0;
+    for (unsigned int i = 0; i < THROTTLE_NOPS; ++i)
+      asm volatile("nop");
+  }
+}
+
+void
+uartflush(void)
+{
+  while ((UART_REG(LSR) & LSR_TEMT) == 0)
+    ;
+}
+
+void
+consoleputc(char c)
+{
+  uartputc_sync(c);
+  if (!banner_active)
+    return;
+#if LAB1_BANNER_PROTOCOL == 1
+  uartputc_sync('.');
+#elif LAB1_BANNER_PROTOCOL == 2
+  checksum += (uchar)c;
+#elif LAB1_BANNER_PROTOCOL != 0
+#error Unsupported LAB1_BANNER_PROTOCOL
+#endif
+}
+
+void
+banner_begin(void)
+{
+  checksum = 0;
+  banner_active = 1;
+}
+
+void
+banner_end(void)
+{
+  banner_active = 0;
+#if LAB1_BANNER_PROTOCOL == 2
+  // The checksum is the final segment and does not checksum itself.
+  printf("[chk=%lu]", checksum);
+#endif
+}

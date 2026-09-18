@@ -1,4 +1,30 @@
-lab1 初始代码骨架(自动生成)
+lab1 已实现：启动与串口输出
+======================
+学号 2024302111379，协议 2，12 KB 内核栈。
+
+运行：
+  make             # 构建默认内核
+  make qemu        # 启动；退出按 Ctrl-a，然后 x
+  make test        # QEMU 精确输出、printf 边界、复位与多核测试
+  python3 check_expect.py 2024302111379
+
+默认输出（最后一个 ] 后没有换行）：
+  OSLAB1 sid=2024302111379 mod97=0x48
+  [chk=2301]
+
+设计与验收说明：LAB1_DESIGN.md
+精确期望字节：expect_banner.txt
+自动化验证：tests/test_lab1.py
+测试镜像：build/lab1-test/kernel（不会替换默认内核）
+测试日志：build/lab1-results/
+
+预置 kernel.ld、riscv.h、types.h、memlayout.h、course_sid.h 保持不变。
+kernel/bss.ld 仅补充 BSS 边界符号；kernel/defs.h 声明实验内部接口。
+本实验只支持单核上下文的轮询输出，其他 hart 停驻；输入和中断处理留给后续实验。
+
+以下保留初始骨架说明和课程推荐工作流，便于追溯。
+
+lab1 初始代码骨架(自动生成，历史说明)
 ======================
 你所拥有的文件: kernel/kernel.ld(lab1 注释版)、kernel/riscv.h(底层硬件宏定义，完整)、
                Makefile、kernel/course_sid.h(个性化参数文件，请勿修改)。
