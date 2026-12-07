@@ -190,7 +190,7 @@ def main():
             "expect_banner.txt disagrees with independently computed personal protocol")
     subprocess.run(["python3", "check_expect.py", str(parameter("COURSE_SID"))],
                    cwd=ROOT, check=True)
-    normal = ROOT / "kernel/kernel"
+    normal = ROOT / "build/lab1-banner/kernel"
     printf_kernel = ROOT / "build/lab1-test/kernel"
     check_elf(normal)
     check_elf(printf_kernel)

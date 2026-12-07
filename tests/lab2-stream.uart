@@ -1,0 +1,11 @@
+# Four reads must complete without a line delimiter.
+SEND bufstorm
+EXPECT bufstorm\n
+SENDRAW A
+EXPECT AA
+SENDRAW B
+EXPECT BB
+SENDRAW C
+EXPECT CC
+SENDRAW D
+EXPECT DDBUFSTORM lines=4 bytes=4\nsh>\x20

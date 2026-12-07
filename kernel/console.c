@@ -3,12 +3,27 @@
 #include "course_sid.h"
 #include "defs.h"
 
+#ifndef LAB1_ONLY
+#include "console_input.h"
+#include "riscv.h"
+#ifdef LAB2_TEST_LINE_MODE
+#define INPUT_SEMANTICS 0
+#else
+#define INPUT_SEMANTICS LAB2_BUF_SEMANTICS
+#endif
+_Static_assert(INPUT_SEMANTICS == 0 || INPUT_SEMANTICS == 1, "input mode");
+static struct console_input input;
+#endif
+
 #define UART_REG(offset) (*(volatile uchar *)(UART0 + (offset)))
 #define THR 0
+#define RHR 0
 #define IER 1
 #define FCR 2
 #define LCR 3
 #define LSR 5
+#define IER_RX_ENABLE (1 << 0)
+#define LSR_RX_READY (1 << 0)
 #define LSR_THRE (1 << 5)
 #define LSR_TEMT (1 << 6)
 #define THROTTLE_PERIOD (16 + COURSE_SID % 16)
@@ -22,7 +37,7 @@ void
 uartinit(void)
 {
   UART_REG(LCR) = 0x03;  // DLAB=0; 8 data bits, no parity, 1 stop bit.
-  UART_REG(IER) = 0x00;  // Polling only: no UART interrupts.
+  UART_REG(IER) = 0x00;  // Enable RX only after the interrupt vectors are ready.
   UART_REG(LCR) = 0x80;  // DLAB=1: offsets 0 and 1 become divisor latches.
   UART_REG(0) = 3;       // 38400 baud with the standard 1.8432 MHz clock.
   UART_REG(1) = 0;
@@ -83,3 +98,38 @@ banner_end(void)
   printf("[chk=%lu]", checksum);
 #endif
 }
+
+#ifndef LAB1_ONLY
+void
+uartenable_rx(void)
+{
+  UART_REG(IER) = IER_RX_ENABLE;
+}
+
+void
+uartintr(void)
+{
+  while (UART_REG(LSR) & LSR_RX_READY) {
+    char c = UART_REG(RHR);
+    if (c == '\r')
+      c = '\n';
+    if (console_input_put(&input, c, INPUT_SEMANTICS))
+      consoleputc(c);
+  }
+}
+
+int
+consoleread(char *buf, int n)
+{
+  // Entry is an ecall on hart 0, with SIE cleared by the CPU.
+  int copied;
+  while ((copied = console_input_read(&input, buf, n, INPUT_SEMANTICS)) == 0) {
+    // WFI observes locally enabled pending interrupts even with global SIE off.
+    // Keeping SIE off from the empty check through WFI avoids a lost wakeup.
+    asm volatile("wfi" ::: "memory");
+    intr_on();
+    intr_off();
+  }
+  return copied;
+}
+#endif

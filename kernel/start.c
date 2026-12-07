@@ -27,6 +27,9 @@ start(void)
   w_mstatus(status);
   w_mepc((uint64)main);
   w_tp(0);
+#ifndef LAB1_ONLY
+  timerinit();
+#endif
   asm volatile("mret" ::: "memory");
   __builtin_unreachable();
 }

@@ -1,4 +1,17 @@
-lab1 已实现：启动与串口输出
+lab2：系统调用与中断驱动的控制台
+================================
+
+需要 RISC-V ELF 工具链、QEMU、Perl、Python 3 和宿主 C 编译器。
+
+  make -j kernel    # 构建内核和内嵌用户程序
+  make qemu         # 启动到 sh>，运行 hi、badecall、bufstorm 或 spin
+  make test         # Lab 1 精确输出回归
+  make test-lab2    # 两种输入语义、系统调用、长输入和中断测试
+
+QEMU 退出键为 Ctrl-a 然后 x。spin 持续运行，演示键盘回显后用该组合键退出。
+流程图和验收说明见 LAB2_DESIGN.md，测试日志在 build/lab2-results/。
+
+lab1 历史记录：启动与串口输出
 ======================
 学号 2024302111379，协议 2，12 KB 内核栈。
 

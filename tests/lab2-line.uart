@@ -1,0 +1,50 @@
+# UART echoes A and B as received. bufstorm echoes the assembled line after LF.
+SEND bufstorm
+EXPECT bufstorm\n
+SENDRAW A
+EXPECT A
+WAIT 100
+SENDRAW B
+EXPECT B
+WAIT 100
+SEND
+EXPECT \nAB\n
+SEND
+EXPECT \n\n
+SEND
+EXPECT \n\n
+SEND
+EXPECT \n\nBUFSTORM lines=4 bytes=6\nsh>\x20
+
+# An overlong line keeps its first 127 bytes and one slot for LF.
+SEND bufstorm
+EXPECT bufstorm\n
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+SENDRAW ~~~~~~~~~~~~~~~~
+WAIT 25
+EXPECT ~{127}
+SEND
+EXPECT \n~{127}\n
+SEND
+EXPECT \n\n
+SEND
+EXPECT \n\n
+SEND
+EXPECT \n\nBUFSTORM lines=4 bytes=131\nsh>\x20

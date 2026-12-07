@@ -45,6 +45,10 @@ main(void)
   banner_end();
 #endif
   uartflush();
+#ifdef LAB1_ONLY
   for (;;)
     asm volatile("wfi");
+#else
+  lab2boot();
+#endif
 }

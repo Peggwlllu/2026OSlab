@@ -2,3 +2,7 @@
 /kernel/kernel
 /build/
 __pycache__/
+/user-flat/
+/user/usys.S
+/kernel/userimg.S
+/kernel/userimg.S.tmp
