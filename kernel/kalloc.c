@@ -11,6 +11,7 @@ extern char kernel_end[];
 #define JUNK_PATTERN 0x0101010101010101ULL
 
 static struct {
+  struct spinlock lock;
   uint64 pa_start;
   uint64 pa_end;
   uint64 cap_pages;
@@ -71,6 +72,7 @@ kinit(void)
   if (cap_pages > MAX_PAGES)
     panic("kinit: page count exceeds MAX_PAGES");
 
+  initlock(&kmem.lock, "kmem");
   kmem.pa_start = start;
   kmem.cap_pages = cap_pages;
   kmem.pa_end = start + cap_pages * PGSIZE;
@@ -104,6 +106,7 @@ kfree(void *pa)
     panic("kfree: invalid physical address");
 
   uint64 idx = (addr - kmem.pa_start) / PGSIZE;
+  acquire(&kmem.lock);
   if (bitmap_test(idx))
     panic("kfree: double free");
 
@@ -128,6 +131,7 @@ kfree(void *pa)
       kmem.left_hint = (long)w;
   }
 #endif
+  release(&kmem.lock);
 }
 
 static inline int
@@ -227,12 +231,16 @@ pick_free_index(void)
 void *
 kalloc(void)
 {
-  if (kmem.free_pages == 0)
+  acquire(&kmem.lock);
+  if (kmem.free_pages == 0) {
+    release(&kmem.lock);
     return 0;
+  }
 
   uint64 idx = pick_free_index();
   bitmap_clear(idx);
   kmem.free_pages--;
+  release(&kmem.lock);
 
   void *pa = (void *)(kmem.pa_start + idx * PGSIZE);
   fill_page_u64(pa, 0);
@@ -242,7 +250,10 @@ kalloc(void)
 uint64
 kalloc_free_pages(void)
 {
-  return kmem.free_pages;
+  acquire(&kmem.lock);
+  uint64 n = kmem.free_pages;
+  release(&kmem.lock);
+  return n;
 }
 
 uint64

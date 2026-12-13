@@ -2,19 +2,21 @@
 #define KERNEL_DEFS_H
 
 #include "memlayout.h"
+#include "param.h"
 
-// QEMU virt CLINT timer registers (hart 0, 10 MHz timebase).
-#define CLINT_MTIMECMP0 (CLINT_BASE + 0x4000)
-#define CLINT_MTIME     (CLINT_BASE + 0xbff8)
-#define TIMER_INTERVAL  1000000
+// QEMU virt CLINT timer registers (10 MHz timebase).
+#define CLINT_MTIMECMP(hart) (CLINT_BASE + 0x4000 + 8 * (hart))
+#define CLINT_MTIME          (CLINT_BASE + 0xbff8)
+#define TIMER_INTERVAL       1000000
 
-// Custom observation syscall number (outside 1..22 and 90..99).
-#define SYS_dumppagetable 23
+// Custom observation syscall number (outside 1..25 and 90..99).
+#define SYS_dumppagetable 26
 
 #ifndef __ASSEMBLER__
 
 #include "types.h"
 #include "riscv.h"
+#include "spinlock.h"
 
 struct context {
   uint64 ra;
@@ -33,6 +35,14 @@ struct context {
   uint64 s9;
   uint64 s10;
   uint64 s11;
+};
+
+struct cpu {
+  struct proc *proc;
+  struct context context;
+  int noff;
+  int intena;
+  int rr_idx;
 };
 
 // Keep all offsets synchronized with kernel/trampoline.S.
@@ -78,10 +88,25 @@ struct trapframe {
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 struct proc {
+  struct spinlock lock;
+
+  // Protected by p->lock:
   enum procstate state;
-  int pid;
+  void *chan;
+  int killed;
   int xstate;
+  int pid;
+  int cpu_ticks;
+  int last_slice_ticks;
+  int tickets;
+  int base_prio;
+  int eff_prio;
+  int wait_ticks;
+
+  // Protected by global wait_lock:
   struct proc *parent;
+
+  // Private to the process (or immutable after allocation):
   uint64 kstack;
   uint64 sz;
   uint64 heap_base;
@@ -98,7 +123,16 @@ void machine_trap(void);
 void supervisor_trap(void);
 void panic(const char *msg) __attribute__((noreturn));
 
+// spinlock.c
+void initlock(struct spinlock *lk, char *name);
+void acquire(struct spinlock *lk);
+void release(struct spinlock *lk);
+int holding(struct spinlock *lk);
+void push_off(void);
+void pop_off(void);
+
 // console.c
+void consoleinit(void);
 void uartinit(void);
 void uartputc_sync(char c);
 void uartflush(void);
@@ -108,9 +142,10 @@ void banner_end(void);
 void uartenable_rx(void);
 void uartintr(void);
 int consoleread(pagetable_t pagetable, uint64 dstva, int n);
-int console_has_input(void);
 
 // printf.c
+void printfinit(void);
+void set_panicked(void);
 int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // kalloc.c
@@ -143,27 +178,41 @@ void memset_bytes(void *dst, int c, uint64 n);
 void memmove_bytes(void *dst, const void *src, uint64 n);
 
 // proc.c
+int cpuid(void);
+struct cpu *mycpu(void);
+struct proc *myproc(void);
 void procinit(void);
 void proc_mapstacks(pagetable_t kpgtbl);
 pagetable_t proc_pagetable(struct proc *p);
 void proc_freepagetable(pagetable_t pagetable, uint64 sz);
 void userinit(void);
-struct proc *myproc(void);
 void scheduler(void) __attribute__((noreturn));
 void sched(void);
 void yield(void);
-void wakeup_readers(void);
+void sleep(void *chan, struct spinlock *lk);
+void wakeup(void *chan);
 int proc_getpid(void);
 int proc_fork(void);
 int proc_exec(const char *name);
 int proc_wait(uint64 status_va);
 void proc_exit(int status) __attribute__((noreturn));
 uint64 proc_sbrk(int n, int policy);
+int proc_pause(int n);
+int proc_kill(int pid);
+int proc_killed(struct proc *p);
+int proc_schedstat(int pid, uint64 cpu_va, uint64 slice_va);
+int proc_setickets(int tickets);
+void proc_on_tick(void);
 int proc_dump_pagetable(int pid);
 
 // trap.c
+extern struct spinlock tickslock;
+extern uint ticks;
 void timerinit(void);
 void trapinit(void);
+void trapinithart(void);
+void plicinit(void);
+void plicinithart(void);
 void usertrapret(void) __attribute__((noreturn));
 uint64 usertrap(void);
 void kerneltrap(void);

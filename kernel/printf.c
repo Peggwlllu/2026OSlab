@@ -1,6 +1,27 @@
 #include <stdarg.h>
 #include "defs.h"
 
+#ifndef LAB1_ONLY
+extern void console_set_panicked(void);
+static struct spinlock pr_lock;
+static int pr_lock_ready = 0;
+static volatile int pr_panicked = 0;
+
+void
+printfinit(void)
+{
+  initlock(&pr_lock, "pr");
+  pr_lock_ready = 1;
+}
+
+void
+set_panicked(void)
+{
+  pr_panicked = 1;
+  console_set_panicked();
+}
+#endif
+
 static int
 print_unsigned(unsigned long value, unsigned int base)
 {
@@ -34,6 +55,11 @@ print_signed(long value)
 int
 printf(const char *fmt, ...)
 {
+#ifndef LAB1_ONLY
+  int locking = (pr_lock_ready && !pr_panicked);
+  if (locking)
+    acquire(&pr_lock);
+#endif
   va_list args;
   va_start(args, fmt);
   int count = 0;
@@ -81,5 +107,9 @@ printf(const char *fmt, ...)
     }
   }
   va_end(args);
+#ifndef LAB1_ONLY
+  if (locking)
+    release(&pr_lock);
+#endif
   return count;
 }

@@ -1,7 +1,7 @@
 #include "kernel/types.h"
 #include "user/user.h"
 
-#define SYS_dumppagetable 23
+#define SYS_dumppagetable 26
 
 static int
 dumppagetable_raw(int pid)

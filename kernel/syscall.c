@@ -77,6 +77,15 @@ sys_exec(uint64 address)
   return proc_exec(name);
 }
 
+static uint64
+sys_uptime(void)
+{
+  acquire(&tickslock);
+  uint x = ticks;
+  release(&tickslock);
+  return x;
+}
+
 void
 syscall(struct trapframe *frame)
 {
@@ -100,11 +109,29 @@ syscall(struct trapframe *frame)
   case SYS_wait:
     result = proc_wait(argaddr(frame, 0));
     break;
+  case SYS_kill:
+    result = proc_kill(argint(frame, 0));
+    break;
   case SYS_sbrk:
     result = (long)proc_sbrk(argint(frame, 0), argint(frame, 1));
     break;
+  case SYS_pause:
+    result = proc_pause(argint(frame, 0));
+    break;
+  case SYS_uptime:
+    result = (long)sys_uptime();
+    break;
   case SYS_exit:
     proc_exit(argint(frame, 0));
+    break;
+  case SYS_schedstat:
+    result = proc_schedstat(argint(frame, 0), argaddr(frame, 1), argaddr(frame, 2));
+    break;
+  case SYS_time_rdtime:
+    result = (long)r_time();
+    break;
+  case SYS_setickets:
+    result = proc_setickets(argint(frame, 0));
     break;
   case SYS_dumppagetable:
     result = proc_dump_pagetable(argint(frame, 0));

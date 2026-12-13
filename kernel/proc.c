@@ -6,6 +6,9 @@
 #include "vm.h"
 #include "defs.h"
 
+#define DEFAULT_TICKETS (7 + (int)(COURSE_SID % 13))
+#define AGING_TICKS     8
+
 struct program_entry {
   uint64 start;
   uint64 end;
@@ -18,10 +21,11 @@ struct program_entry {
 extern const struct program_entry _uprog_table;
 extern char trampoline[];
 
+static struct cpu cpus[NCPU];
 static struct proc proc[NPROC];
-static struct proc *current_proc;
 static struct proc *initproc;
-static struct context scheduler_context;
+static struct spinlock pid_lock;
+static struct spinlock wait_lock;
 static int next_pid = 1;
 
 static int
@@ -43,22 +47,60 @@ copy_name(char *dst, const char *src, int cap)
   dst[i] = '\0';
 }
 
-static void
-forkret(void)
+int
+cpuid(void)
 {
-  usertrapret();
+  return (int)r_tp();
+}
+
+struct cpu *
+mycpu(void)
+{
+  return &cpus[cpuid()];
 }
 
 struct proc *
 myproc(void)
 {
-  return current_proc;
+  push_off();
+  struct cpu *c = mycpu();
+  struct proc *p = c->proc;
+  pop_off();
+  return p;
+}
+
+static int
+allocpid(void)
+{
+  acquire(&pid_lock);
+  int pid = next_pid++;
+  if (next_pid > 0x7fffffff)
+    next_pid = 2;
+  release(&pid_lock);
+  return pid;
+}
+
+static void
+forkret(void)
+{
+  // First execution of a newly allocated process still holds p->lock from scheduler().
+  release(&myproc()->lock);
+  usertrapret();
 }
 
 void
 procinit(void)
 {
+  initlock(&pid_lock, "nextpid");
+  initlock(&wait_lock, "wait_lock");
+  for (int i = 0; i < NCPU; i++) {
+    cpus[i].proc = 0;
+    cpus[i].noff = 0;
+    cpus[i].intena = 0;
+    cpus[i].rr_idx = NPROC - 1;
+  }
   for (int i = 0; i < NPROC; i++) {
+    initlock(&proc[i].lock, "proc");
     proc[i].state = UNUSED;
     proc[i].kstack = KSTACK(i);
     proc[i].pagetable = 0;
@@ -114,41 +156,6 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
   uvmfree(pagetable, sz);
 }
 
-static struct proc *
-allocproc(void)
-{
-  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-    if (p->state != UNUSED)
-      continue;
-
-    p->trapframe = (struct trapframe *)kalloc();
-    if (p->trapframe == 0)
-      return 0;
-
-    p->pagetable = proc_pagetable(p);
-    if (p->pagetable == 0) {
-      kfree(p->trapframe);
-      p->trapframe = 0;
-      return 0;
-    }
-
-    p->pid = next_pid++;
-    if (next_pid > 0x7fffffff)
-      next_pid = 2;
-    p->state = USED;
-    p->xstate = 0;
-    p->parent = 0;
-    p->sz = 0;
-    p->heap_base = 0;
-    p->name[0] = '\0';
-    memset_bytes(&p->context, 0, sizeof(p->context));
-    p->context.ra = (uint64)forkret;
-    p->context.sp = p->kstack + PGSIZE;
-    return p;
-  }
-  return 0;
-}
-
 static void
 freeproc(struct proc *p)
 {
@@ -164,9 +171,66 @@ freeproc(struct proc *p)
   p->heap_base = 0;
   p->pid = 0;
   p->parent = 0;
+  p->chan = 0;
+  p->killed = 0;
   p->xstate = 0;
+  p->cpu_ticks = 0;
+  p->last_slice_ticks = 0;
+  p->tickets = 0;
+  p->base_prio = 0;
+  p->eff_prio = 0;
+  p->wait_ticks = 0;
   p->name[0] = '\0';
   p->state = UNUSED;
+}
+
+// Look in proc[] for an UNUSED slot.
+// If found, initialize state and return with p->lock held.
+static struct proc *
+allocproc(void)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      release(&p->lock);
+      continue;
+    }
+
+    p->pid = allocpid();
+    p->state = USED;
+    p->trapframe = (struct trapframe *)kalloc();
+    if (p->trapframe == 0) {
+      freeproc(p);
+      release(&p->lock);
+      return 0;
+    }
+
+    p->pagetable = proc_pagetable(p);
+    if (p->pagetable == 0) {
+      freeproc(p);
+      release(&p->lock);
+      return 0;
+    }
+
+    p->xstate = 0;
+    p->killed = 0;
+    p->chan = 0;
+    p->parent = 0;
+    p->sz = 0;
+    p->heap_base = 0;
+    p->cpu_ticks = 0;
+    p->last_slice_ticks = 0;
+    p->tickets = DEFAULT_TICKETS;
+    p->base_prio = 1;
+    p->eff_prio = 1;
+    p->wait_ticks = 0;
+    p->name[0] = '\0';
+    memset_bytes(&p->context, 0, sizeof(p->context));
+    p->context.ra = (uint64)forkret;
+    p->context.sp = p->kstack + PGSIZE;
+    return p;
+  }
+  return 0;
 }
 
 static int
@@ -203,10 +267,9 @@ find_program(const char *name)
   return 0;
 }
 
-int
-proc_exec(const char *name)
+static int
+exec_into(struct proc *p, const char *name)
 {
-  struct proc *p = myproc();
   if (p == 0)
     return -1;
 
@@ -278,6 +341,12 @@ proc_exec(const char *name)
   return 0;
 }
 
+int
+proc_exec(const char *name)
+{
+  return exec_into(myproc(), name);
+}
+
 void
 userinit(void)
 {
@@ -286,37 +355,60 @@ userinit(void)
     panic("userinit: allocproc");
 
   initproc = p;
-  current_proc = p;
-  if (proc_exec("sh") < 0)
+  release(&p->lock);
+
+  if (exec_into(p, "sh") < 0)
     panic("userinit: cannot load sh");
-  current_proc = 0;
 
   // Separate Lab 1 banner output (no trailing newline) from the dump block.
   printf("\n");
   dump_pagetable(p->pagetable);
+
+  acquire(&p->lock);
   p->state = RUNNABLE;
+  release(&p->lock);
 }
 
+// Per-CPU scheduler implementing Policy ID 9:
+// 2-level priority (1 = high, 0 = low) with round-robin cursor rr_idx
+// within each level and 8-tick aging from level 0 to level 1.
 void
 scheduler(void)
 {
+  struct cpu *c = mycpu();
+  c->proc = 0;
+
   for (;;) {
-    intr_off();
+    intr_on();
     int found = 0;
-    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-      if (p->state == RUNNABLE) {
-        p->state = RUNNING;
-        current_proc = p;
-        swtch(&scheduler_context, &p->context);
-        current_proc = 0;
-        found = 1;
+    int start = (c->rr_idx + 1) % NPROC;
+
+    for (int prio = 1; prio >= 0 && !found; prio--) {
+      for (int off = 0; off < NPROC; off++) {
+        int idx = (start + off) % NPROC;
+        struct proc *p = &proc[idx];
+        acquire(&p->lock);
+        if (p->state == RUNNABLE && p->eff_prio == prio) {
+          c->rr_idx = idx;
+          p->state = RUNNING;
+          p->wait_ticks = 0;
+          p->last_slice_ticks = 0;
+          c->proc = p;
+
+          swtch(&c->context, &p->context);
+
+          c->proc = 0;
+          found = 1;
+          release(&p->lock);
+          break;
+        }
+        release(&p->lock);
       }
     }
+
     if (!found) {
-      // Wait with SIE off to avoid a lost wakeup, then briefly service IRQs.
-      asm volatile("wfi" ::: "memory");
       intr_on();
-      intr_off();
+      asm volatile("wfi");
     }
   }
 }
@@ -325,29 +417,87 @@ void
 sched(void)
 {
   struct proc *p = myproc();
-  if (p == 0 || p->state == RUNNING)
-    panic("sched");
+  if (!holding(&p->lock))
+    panic("sched p->lock");
+  if (mycpu()->noff != 1)
+    panic("sched locks");
+  if (p->state == RUNNING)
+    panic("sched running");
   if (intr_get())
-    panic("sched: interrupts enabled");
-  swtch(&p->context, &scheduler_context);
+    panic("sched interruptible");
+
+  int intena = mycpu()->intena;
+  swtch(&p->context, &mycpu()->context);
+  mycpu()->intena = intena;
 }
 
 void
 yield(void)
 {
   struct proc *p = myproc();
-  if (p == 0)
-    return;
+  acquire(&p->lock);
   p->state = RUNNABLE;
   sched();
+  release(&p->lock);
 }
 
 void
-wakeup_readers(void)
+sleep(void *chan, struct spinlock *lk)
+{
+  struct proc *p = myproc();
+
+#ifdef LAB4_REPRO_LOST_WAKEUP
+  // Deliberately unsafe order for Stage 3 lost-wakeup reproduction only.
+  release(lk);
+  for (volatile int d = 0; d < 1000000; d++)
+    ;
+  acquire(&p->lock);
+#else
+  // Acquire p->lock before releasing lk so wakeup() cannot miss the transition.
+  acquire(&p->lock);
+  release(lk);
+#endif
+
+  p->chan = chan;
+  p->state = SLEEPING;
+
+  sched();
+
+  p->chan = 0;
+  release(&p->lock);
+  acquire(lk);
+}
+
+void
+wakeup(void *chan)
+{
+  struct proc *cur = myproc();
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    if (p != cur) {
+      acquire(&p->lock);
+      if (p->state == SLEEPING && p->chan == chan) {
+        p->state = RUNNABLE;
+        p->wait_ticks = 0;
+      }
+      release(&p->lock);
+    }
+  }
+}
+
+// Advance aging counters for RUNNABLE low-priority processes once per global tick.
+void
+proc_on_tick(void)
 {
   for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-    if (p->state == SLEEPING)
-      p->state = RUNNABLE;
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      p->wait_ticks++;
+      if (p->wait_ticks >= AGING_TICKS && p->eff_prio < 1) {
+        p->eff_prio = 1;
+        p->wait_ticks = 0;
+      }
+    }
+    release(&p->lock);
   }
 }
 
@@ -355,6 +505,36 @@ int
 proc_getpid(void)
 {
   return myproc()->pid;
+}
+
+int
+proc_killed(struct proc *p)
+{
+  if (p == 0)
+    return 0;
+  acquire(&p->lock);
+  int k = p->killed;
+  release(&p->lock);
+  return k;
+}
+
+int
+proc_kill(int pid)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED) {
+      p->killed = 1;
+      if (p->state == SLEEPING) {
+        p->state = RUNNABLE;
+        p->wait_ticks = 0;
+      }
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }
 
 int
@@ -367,6 +547,7 @@ proc_fork(void)
 
   if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
     freeproc(np);
+    release(&np->lock);
     return -1;
   }
 
@@ -374,10 +555,20 @@ proc_fork(void)
   np->heap_base = p->heap_base;
   *(np->trapframe) = *(p->trapframe);
   np->trapframe->a0 = 0;
-  np->parent = p;
   copy_name(np->name, p->name, sizeof(np->name));
+
+  int pid = np->pid;
+  release(&np->lock);
+
+  acquire(&wait_lock);
+  np->parent = p;
+  release(&wait_lock);
+
+  acquire(&np->lock);
   np->state = RUNNABLE;
-  return np->pid;
+  release(&np->lock);
+
+  return pid;
 }
 
 int
@@ -389,29 +580,49 @@ proc_wait(uint64 status_va)
                        PTE_V | PTE_U | PTE_W) != 0)
     return -1;
 
+  acquire(&wait_lock);
   for (;;) {
     int have_kids = 0;
     for (struct proc *np = proc; np < &proc[NPROC]; np++) {
       if (np->parent != p)
         continue;
+      acquire(&np->lock);
       have_kids = 1;
       if (np->state == ZOMBIE) {
         int pid = np->pid;
+        int xstate = np->xstate;
         if (status_va != 0 &&
-            copyout(p->pagetable, status_va, (const char *)&np->xstate,
-                    sizeof(np->xstate)) < 0) {
-          freeproc(np);
+            copyout(p->pagetable, status_va, (const char *)&xstate,
+                    sizeof(xstate)) < 0) {
+          release(&np->lock);
+          release(&wait_lock);
           return -1;
         }
         freeproc(np);
+        release(&np->lock);
+        release(&wait_lock);
         return pid;
       }
+      release(&np->lock);
     }
-    if (!have_kids)
-      return -1;
 
-    p->state = SLEEPING;
-    sched();
+    if (!have_kids || proc_killed(p)) {
+      release(&wait_lock);
+      return -1;
+    }
+
+    sleep(p, &wait_lock);
+  }
+}
+
+static void
+reparent(struct proc *p)
+{
+  for (struct proc *np = proc; np < &proc[NPROC]; np++) {
+    if (np->parent == p) {
+      np->parent = initproc;
+      wakeup(initproc);
+    }
   }
 }
 
@@ -422,19 +633,15 @@ proc_exit(int status)
   if (p == initproc)
     panic("init/sh exited");
 
-  for (struct proc *np = proc; np < &proc[NPROC]; np++) {
-    if (np->parent == p) {
-      np->parent = initproc;
-      if (initproc && initproc->state == SLEEPING)
-        initproc->state = RUNNABLE;
-    }
-  }
+  acquire(&wait_lock);
+  reparent(p);
+  wakeup(p->parent);
 
-  if (p->parent && p->parent->state == SLEEPING)
-    p->parent->state = RUNNABLE;
-
+  acquire(&p->lock);
   p->xstate = status;
   p->state = ZOMBIE;
+  release(&wait_lock);
+
   sched();
   panic("zombie exit");
 }
@@ -442,7 +649,7 @@ proc_exit(int status)
 uint64
 proc_sbrk(int n, int policy)
 {
-  (void)policy; // Lab 3 handles both SBRK_EAGER and SBRK_LAZY eagerly.
+  (void)policy;
   struct proc *p = myproc();
   uint64 oldsz = p->sz;
   if (n == 0)
@@ -465,21 +672,111 @@ proc_sbrk(int n, int policy)
 }
 
 int
+proc_pause(int n)
+{
+  if (n < 0)
+    return -1;
+  if (n == 0)
+    return 0;
+
+  struct proc *p = myproc();
+  acquire(&tickslock);
+  uint ticks0 = ticks;
+  while (ticks - ticks0 < (uint)n) {
+    if (proc_killed(p)) {
+      release(&tickslock);
+      return -1;
+    }
+    sleep(&ticks, &tickslock);
+  }
+  release(&tickslock);
+  return 0;
+}
+
+int
+proc_schedstat(int pid, uint64 cpu_va, uint64 slice_va)
+{
+  if (cpu_va == 0 || slice_va == 0)
+    return -1;
+  if (pid != -1 && pid <= 0)
+    return -1;
+
+  struct proc *cur = myproc();
+  int cpu_ticks = 0;
+  int last_slice = 0;
+  int found = 0;
+
+  if (pid == -1) {
+    acquire(&cur->lock);
+    cpu_ticks = cur->cpu_ticks;
+    last_slice = cur->last_slice_ticks;
+    found = 1;
+    release(&cur->lock);
+  } else {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->pid == pid &&
+          (p->state == RUNNING || p->state == RUNNABLE || p->state == SLEEPING)) {
+        cpu_ticks = p->cpu_ticks;
+        last_slice = p->last_slice_ticks;
+        found = 1;
+        release(&p->lock);
+        break;
+      }
+      release(&p->lock);
+    }
+  }
+
+  if (!found)
+    return -1;
+
+  if (copyout(cur->pagetable, cpu_va, (const char *)&cpu_ticks, sizeof(cpu_ticks)) < 0)
+    return -1;
+  if (copyout(cur->pagetable, slice_va, (const char *)&last_slice, sizeof(last_slice)) < 0)
+    return -1;
+  return 0;
+}
+
+int
+proc_setickets(int tickets)
+{
+  if (tickets < 1)
+    return -1;
+
+  struct proc *p = myproc();
+  int prio = (tickets < DEFAULT_TICKETS) ? 0 : 1;
+
+  acquire(&p->lock);
+  p->tickets = tickets;
+  p->base_prio = prio;
+  p->eff_prio = prio;
+  p->wait_ticks = 0;
+  release(&p->lock);
+  return 0;
+}
+
+int
 proc_dump_pagetable(int pid)
 {
   struct proc *target = 0;
   if (pid <= 0) {
     target = myproc();
-  } else {
-    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-      if (p->state != UNUSED && p->pid == pid && p->pagetable != 0) {
-        target = p;
-        break;
-      }
-    }
+    if (target == 0 || target->pagetable == 0)
+      return -1;
+    dump_pagetable(target->pagetable);
+    return 0;
   }
-  if (target == 0 || target->pagetable == 0)
-    return -1;
-  dump_pagetable(target->pagetable);
-  return 0;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid &&
+        (p->state == RUNNING || p->state == RUNNABLE || p->state == SLEEPING) &&
+        p->pagetable != 0) {
+      dump_pagetable(p->pagetable);
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }

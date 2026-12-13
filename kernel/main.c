@@ -33,10 +33,13 @@ printf_selftest(void)
 #endif
 
 #ifndef LAB1_ONLY
+static volatile int started = 0;
+
 void
 panic(const char *msg)
 {
   intr_off();
+  set_panicked();
   printf("panic: %s\n", msg);
   uartflush();
   for (;;)
@@ -47,6 +50,7 @@ panic(const char *msg)
 void
 main(void)
 {
+#ifdef LAB1_ONLY
   uartinit();
 #ifdef LAB1_PRINTF_TEST
   printf_selftest();
@@ -57,19 +61,42 @@ main(void)
   banner_end();
 #endif
   uartflush();
-#ifdef LAB1_ONLY
   for (;;)
     asm volatile("wfi");
 #else
-  kinit();
+  if (cpuid() == 0) {
+    uartinit();
+    banner_begin();
+    printf("OSLAB1 sid=%lu mod97=0x%lx\n", (unsigned long)COURSE_SID,
+           (unsigned long)(COURSE_SID % 97));
+    banner_end();
+    uartflush();
+
+    consoleinit();
+    printfinit();
+    kinit();
 #ifdef LAB3_KERNEL_SELFTEST
-  lab3_kernel_selftest();
+    lab3_kernel_selftest();
 #endif
-  kvminit();
-  kvminithart();
-  procinit();
-  trapinit();
-  userinit();
+    kvminit();
+    kvminithart();
+    procinit();
+    trapinit();
+    trapinithart();
+    plicinit();
+    plicinithart();
+    userinit();
+    __sync_synchronize();
+    started = 1;
+  } else {
+    while (started == 0)
+      ;
+    __sync_synchronize();
+    kvminithart();
+    trapinithart();
+    plicinithart();
+  }
+
   scheduler();
 #endif
 }

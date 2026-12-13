@@ -13,6 +13,10 @@
 #endif
 _Static_assert(INPUT_SEMANTICS == 0 || INPUT_SEMANTICS == 1, "input mode");
 static struct console_input input;
+static struct spinlock cons_lock;
+static struct spinlock uart_tx_lock;
+static int cons_locks_ready = 0;
+static volatile int uart_panicked = 0;
 #endif
 
 #define UART_REG(offset) (*(volatile uchar *)(UART0 + (offset)))
@@ -48,6 +52,11 @@ uartinit(void)
 void
 uartputc_sync(char c)
 {
+#ifndef LAB1_ONLY
+  int use_lock = (cons_locks_ready && !uart_panicked);
+  if (use_lock)
+    acquire(&uart_tx_lock);
+#endif
   while ((UART_REG(LSR) & LSR_THRE) == 0)
     ;
   UART_REG(THR) = (uchar)c;
@@ -58,13 +67,26 @@ uartputc_sync(char c)
     for (unsigned int i = 0; i < THROTTLE_NOPS; ++i)
       asm volatile("nop");
   }
+#ifndef LAB1_ONLY
+  if (use_lock)
+    release(&uart_tx_lock);
+#endif
 }
 
 void
 uartflush(void)
 {
+#ifndef LAB1_ONLY
+  int use_lock = (cons_locks_ready && !uart_panicked);
+  if (use_lock)
+    acquire(&uart_tx_lock);
+#endif
   while ((UART_REG(LSR) & LSR_TEMT) == 0)
     ;
+#ifndef LAB1_ONLY
+  if (use_lock)
+    release(&uart_tx_lock);
+#endif
 }
 
 void
@@ -101,6 +123,20 @@ banner_end(void)
 
 #ifndef LAB1_ONLY
 void
+consoleinit(void)
+{
+  initlock(&cons_lock, "cons");
+  initlock(&uart_tx_lock, "uart_tx");
+  cons_locks_ready = 1;
+}
+
+void
+console_set_panicked(void)
+{
+  uart_panicked = 1;
+}
+
+void
 uartenable_rx(void)
 {
   UART_REG(IER) = IER_RX_ENABLE;
@@ -109,6 +145,7 @@ uartenable_rx(void)
 void
 uartintr(void)
 {
+  acquire(&cons_lock);
   int got = 0;
   while (UART_REG(LSR) & LSR_RX_READY) {
     char c = UART_REG(RHR);
@@ -120,13 +157,8 @@ uartintr(void)
     }
   }
   if (got)
-    wakeup_readers();
-}
-
-int
-console_has_input(void)
-{
-  return input.ready != 0;
+    wakeup(&input);
+  release(&cons_lock);
 }
 
 int
@@ -137,18 +169,16 @@ consoleread(pagetable_t pagetable, uint64 dstva, int n)
   if (want > (int)sizeof(kbuf))
     want = (int)sizeof(kbuf);
 
+  acquire(&cons_lock);
   int copied;
   while ((copied = console_input_read(&input, kbuf, want, INPUT_SEMANTICS)) == 0) {
-    struct proc *p = myproc();
-    if (p) {
-      p->state = SLEEPING;
-      sched();
-    } else {
-      asm volatile("wfi" ::: "memory");
-      intr_on();
-      intr_off();
+    if (proc_killed(myproc())) {
+      release(&cons_lock);
+      return -1;
     }
+    sleep(&input, &cons_lock);
   }
+  release(&cons_lock);
 
   if (copyout(pagetable, dstva, kbuf, (uint64)copied) < 0)
     return -1;

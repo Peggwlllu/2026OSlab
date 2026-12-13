@@ -5,7 +5,7 @@
 void
 start(void)
 {
-  // Bare addresses are physical addresses; lab1 needs no page tables.
+  // Bare addresses are physical addresses; start initializes M-mode per hart.
   w_satp(0);
   asm volatile("sfence.vma zero, zero" ::: "memory");
 
@@ -26,8 +26,10 @@ start(void)
   status |= MSTATUS_MPP_S;
   w_mstatus(status);
   w_mepc((uint64)main);
-  w_tp(0);
+  w_tp(r_mhartid());
 #ifndef LAB1_ONLY
+  // Allow S-mode and U-mode (via syscall) to read cycle/time/instret CSRs.
+  w_mcounteren(r_mcounteren() | 0x7);
   timerinit();
 #endif
   asm volatile("mret" ::: "memory");

@@ -6,6 +6,7 @@ OBJCOPY = riscv64-unknown-elf-objcopy
 READELF = riscv64-unknown-elf-readelf
 HOSTCC ?= cc
 QEMU = qemu-system-riscv64
+CPUS ?= 1
 CFLAGS = -Wall -Werror -O -std=gnu99 -mcmodel=medany -ffreestanding \
          -nostdlib -fno-common -ggdb -march=rv64gc -fno-stack-protector -fno-pie \
          -msmall-data-limit=0 -mno-relax
@@ -14,12 +15,12 @@ LINK_SCRIPTS = kernel/kernel.ld kernel/bss.ld
 
 LAB1_OBJS = kernel/entry.o kernel/start.o kernel/console.o kernel/printf.o kernel/main.o
 OBJS = $(LAB1_OBJS) kernel/vectors.o kernel/trap.o kernel/trampoline.o \
-       kernel/swtch.o kernel/kalloc.o kernel/vm.o kernel/syscall.o kernel/proc.o \
-       kernel/userimg.o
+       kernel/swtch.o kernel/spinlock.o kernel/kalloc.o kernel/vm.o \
+       kernel/syscall.o kernel/proc.o kernel/userimg.o
 KERNEL_DEPS = kernel/course_sid.h kernel/riscv.h kernel/types.h kernel/memlayout.h \
-              kernel/defs.h kernel/param.h kernel/vm.h kernel/console_input.h
+              kernel/defs.h kernel/spinlock.h kernel/param.h kernel/vm.h kernel/console_input.h
 
-.PHONY: kernel test test-lab2 test-lab3 dump qemu clean clean-extra
+.PHONY: kernel test test-lab2 test-lab3 test-lab4 dump qemu clean clean-extra
 .SECONDARY:
 
 kernel: kernel/kernel
@@ -40,11 +41,12 @@ build/user-page.ld: user/user.ld Makefile
 	sed 's/^[[:space:]]*\.data[[:space:]]*:/  . = ALIGN(0x1000);\n  .data :/' $< > $@
 
 # User programs linked at VA 0x0 and embedded with ELF segment boundaries.
-UPROGS = sh hi spin badecall bufstorm badaccess memcap lab3test dumppagetable
+UPROGS = sh hi spin badecall bufstorm badaccess memcap lab3test dumppagetable alt prio_test
+UPROGS += bench lottery_test stride_test
 TEST_PROGS = badecall bufstorm
-UFLAGS = $(CFLAGS) -I. -Iuser
-ULIB = user-flat/ulib.o user-flat/printf.o user-flat/usys.o
-UDEPS = user/user.h kernel/syscall.h kernel/types.h kernel/stat.h kernel/fcntl.h \
+UFLAGS = $(CFLAGS) -I. -Iuser -DSID=2024302111379
+ULIB = user-flat/ulib.o user-flat/printf.o user-flat/usys.o user-flat/common.o
+UDEPS = user/user.h user/common.h kernel/syscall.h kernel/types.h kernel/stat.h kernel/fcntl.h \
         kernel/riscv.h kernel/vm.h Makefile
 
 user/usys.S: user/usys.pl
@@ -117,6 +119,9 @@ dump: kernel/kernel
 test-lab3: kernel/kernel build/lab3-selftest/kernel
 	python3 tests/test_lab3.py --qemu $(QEMU)
 
+test-lab4: kernel/kernel
+	python3 tests/test_lab4.py --qemu $(QEMU)
+
 clean: clean-extra
 	rm -f kernel/*.o kernel/kernel
 	rm -rf build/lab1-banner build/lab1-test build/lab2 build/lab2-line build/lab3-selftest build/user-page.ld
@@ -126,4 +131,4 @@ clean-extra:
 
 # 验收环境固定(排雷环节禁止改动本行以下内容)
 qemu: kernel/kernel
-	$(QEMU) -machine virt -bios none -kernel kernel/kernel -nographic
+	$(QEMU) -machine virt -bios none -kernel kernel/kernel -smp $(CPUS) -nographic

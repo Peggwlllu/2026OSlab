@@ -4,23 +4,29 @@
         .balign 4
         .globl machine_timervec
 machine_timervec:
+        # mscratch points to timer_scratch[hart][0..4]:
+        #   0: saved t1, 8: saved t2, 16: saved t3
+        #  24: CLINT_MTIMECMP(hart), 32: TIMER_INTERVAL
         csrrw t0, mscratch, t0
         sd t1, 0(t0)
         sd t2, 8(t0)
+        sd t3, 16(t0)
 
         csrr t1, mcause
         li t2, 0x8000000000000007
         bne t1, t2, machine_trap
+
         li t1, CLINT_MTIME
         ld t2, 0(t1)
-        li t1, TIMER_INTERVAL
-        add t2, t2, t1
-        li t1, CLINT_MTIMECMP0
+        ld t3, 32(t0)
+        add t2, t2, t3
+        ld t1, 24(t0)
         sd t2, 0(t1)
         csrsi mip, 2             # Notify the delegated S-mode handler (SSIP).
 
         ld t1, 0(t0)
         ld t2, 8(t0)
+        ld t3, 16(t0)
         csrrw t0, mscratch, t0
         mret
 
@@ -28,10 +34,10 @@ machine_timervec:
         .globl kernelvec
 kernelvec:
         # S-mode traps arrive on the active kernel stack with SIE off.
+        # Do not overwrite tp on return so hardware hartid stays intact.
         addi sp, sp, -256
         sd ra,   0(sp)
         sd gp,  16(sp)
-        sd tp,  24(sp)
         sd t0,  32(sp)
         sd t1,  40(sp)
         sd t2,  48(sp)
@@ -64,7 +70,6 @@ kernelvec:
 
         ld ra,   0(sp)
         ld gp,  16(sp)
-        ld tp,  24(sp)
         ld t0,  32(sp)
         ld t1,  40(sp)
         ld t2,  48(sp)

@@ -1,3 +1,18 @@
+lab4：进程上下文切换与调度策略
+================================
+
+需要 RISC-V ELF 工具链、QEMU、Perl、Python 3 和宿主 C 编译器。
+
+  make -j kernel        # 构建内核与内嵌用户程序（含 Lab 4 测试程序）
+  make qemu             # 单核启动到 sh>，可运行 alt、bench、prio_test 等
+  make qemu CPUS=2      # 双核（-smp 2）启动到 sh>
+  make test             # Lab 1 精确输出回归
+  make test-lab2        # Lab 2 输入语义、系统调用与中断回归
+  make test-lab3        # Lab 3 页表、保护页与配额回归
+  make test-lab4        # Lab 4 单核（alt/bench/prio_test/dump）与双核并发回归
+
+设计笔记与思考题见 LAB4_DESIGN.md，测试日志在 build/lab4-results/。
+
 lab3：三级页表与物理内存管理
 ================================
 

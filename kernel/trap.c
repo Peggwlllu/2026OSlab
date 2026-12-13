@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include "types.h"
 #include "course_sid.h"
+#include "param.h"
 #include "memlayout.h"
 #include "riscv.h"
 #include "defs.h"
@@ -36,17 +37,24 @@ extern char trampoline[];
 extern char uservec[];
 extern char userret[];
 
-static uint64 timer_scratch[2];
-static volatile uint64 lab2_ticks;
-static volatile uint64 lab2_timeslices;
+struct spinlock tickslock;
+uint ticks;
+
+static uint64 timer_scratch[NCPU][5];
 
 void
 timerinit(void)
 {
+  int id = (int)r_mhartid();
   volatile uint64 *mtime = (volatile uint64 *)CLINT_MTIME;
-  volatile uint64 *mtimecmp = (volatile uint64 *)CLINT_MTIMECMP0;
+  volatile uint64 *mtimecmp = (volatile uint64 *)CLINT_MTIMECMP(id);
   *mtimecmp = *mtime + TIMER_INTERVAL;
-  asm volatile("csrw mscratch, %0" : : "r"(timer_scratch) : "memory");
+
+  uint64 *scratch = timer_scratch[id];
+  scratch[3] = CLINT_MTIMECMP(id);
+  scratch[4] = TIMER_INTERVAL;
+
+  asm volatile("csrw mscratch, %0" : : "r"(scratch) : "memory");
   asm volatile("csrw mtvec, %0" : : "r"(machine_timervec));
   w_mie(M_TIMER_IRQ);
 }
@@ -54,19 +62,38 @@ timerinit(void)
 void
 trapinit(void)
 {
+  initlock(&tickslock, "time");
+}
+
+void
+trapinithart(void)
+{
   w_stvec((uint64)kernelvec);
-  *(volatile uint *)(PLIC_PRIORITY + 4 * UART0_IRQ) = 1;
-  *(volatile uint *)PLIC_SPRIORITY(0) = 0;
-  *(volatile uint *)PLIC_SENABLE(0) = 1U << UART0_IRQ;
-  uartenable_rx();
   w_sie(SIE_SEIE | S_SOFTWARE_IRQ);
+}
+
+void
+plicinit(void)
+{
+  *(volatile uint *)(PLIC_PRIORITY + 4 * UART0_IRQ) = 1;
+}
+
+void
+plicinithart(void)
+{
+  int hart = cpuid();
+  *(volatile uint *)PLIC_SENABLE(hart) = 1U << UART0_IRQ;
+  *(volatile uint *)PLIC_SPRIORITY(hart) = 0;
+  if (hart == 0)
+    uartenable_rx();
 }
 
 static int
 handle_interrupt(uint64 cause)
 {
   if (cause == IRQ_SUPERVISOR_EXTERNAL) {
-    volatile uint *claim = (volatile uint *)PLIC_SCLAIM(0);
+    int hart = cpuid();
+    volatile uint *claim = (volatile uint *)PLIC_SCLAIM(hart);
     uint irq;
     while ((irq = *claim) != 0) {
       if (irq == UART0_IRQ)
@@ -77,11 +104,14 @@ handle_interrupt(uint64 cause)
   }
   if (cause == IRQ_SUPERVISOR_SOFTWARE) {
     asm volatile("csrc sip, %0" : : "rK"(S_SOFTWARE_IRQ) : "memory");
-    if (++lab2_ticks % LAB2_TICK == 0) {
-      lab2_timeslices++;
-      return 2; // Timeslice expired
+    if (cpuid() == 0) {
+      acquire(&tickslock);
+      ticks++;
+      wakeup(&ticks);
+      release(&tickslock);
+      proc_on_tick();
     }
-    return 1;
+    return 2;
   }
   return 0;
 }
@@ -105,10 +135,6 @@ kerneltrap(void)
     panic("kerneltrap");
   }
 
-  // Only yield if running inside a process context (not scheduler idle loop).
-  if (which == 2 && myproc() != 0 && myproc()->state == RUNNING)
-    yield();
-
   w_sepc(sepc);
   w_sstatus(sstatus);
 }
@@ -118,7 +144,6 @@ usertrapret(void)
 {
   struct proc *p = myproc();
 
-  // Disable interrupts while updating stvec and trapframe for user mode.
   intr_off();
 
   uint64 trampoline_uservec = TRAMPOLINE + ((uint64)uservec - (uint64)trampoline);
@@ -144,7 +169,6 @@ usertrapret(void)
 uint64
 usertrap(void)
 {
-  // Immediately restore kernel trap vector before anything can interrupt.
   w_stvec((uint64)kernelvec);
 
   if ((r_sstatus() & SSTATUS_SPP) != 0)
@@ -155,7 +179,10 @@ usertrap(void)
   uint64 cause = r_scause();
 
   if (cause == USER_ECALL) {
+    if (proc_killed(p))
+      proc_exit(-1);
     p->trapframe->epc += 4;
+    intr_on();
     syscall(p->trapframe);
   } else {
     int which = handle_interrupt(cause);
@@ -164,9 +191,23 @@ usertrap(void)
              p->pid, cause, p->trapframe->epc, r_stval());
       proc_exit(-1);
     }
-    if (which == 2)
-      yield();
+    if (which == 2) {
+      acquire(&p->lock);
+      p->cpu_ticks++;
+      p->last_slice_ticks++;
+      int preempt = (p->last_slice_ticks >= LAB2_TICK);
+      if (preempt) {
+        p->eff_prio = p->base_prio;
+        p->wait_ticks = 0;
+      }
+      release(&p->lock);
+      if (preempt)
+        yield();
+    }
   }
+
+  if (proc_killed(p))
+    proc_exit(-1);
 
   usertrapret();
 }
