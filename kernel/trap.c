@@ -1,16 +1,16 @@
 #include <stddef.h>
-#include "lab2.h"
+#include "types.h"
 #include "course_sid.h"
-#include "defs.h"
 #include "memlayout.h"
 #include "riscv.h"
+#include "defs.h"
 
-#define IRQ_FLAG (1UL << 63)
+#define IRQ_FLAG                (1UL << 63)
 #define IRQ_SUPERVISOR_SOFTWARE (IRQ_FLAG | 1)
 #define IRQ_SUPERVISOR_EXTERNAL (IRQ_FLAG | 9)
-#define S_SOFTWARE_IRQ (1UL << 1)
-#define M_TIMER_IRQ (1UL << 7)
-#define USER_ECALL 8
+#define S_SOFTWARE_IRQ          (1UL << 1)
+#define M_TIMER_IRQ             (1UL << 7)
+#define USER_ECALL              8
 
 #define FRAME_OFFSET(field, offset) \
   _Static_assert(offsetof(struct trapframe, field) == offset, #field " offset")
@@ -32,9 +32,9 @@ _Static_assert(LAB2_TICK > 0, "positive timeslice");
 
 extern void machine_timervec(void);
 extern void kernelvec(void);
-extern void uservec(void);
-extern char boot_stack_top[];
-uint64 usertrap(void);
+extern char trampoline[];
+extern char uservec[];
+extern char userret[];
 
 static uint64 timer_scratch[2];
 static volatile uint64 lab2_ticks;
@@ -43,9 +43,9 @@ static volatile uint64 lab2_timeslices;
 void
 timerinit(void)
 {
-  volatile uint64 *mtime = (volatile uint64 *)LAB2_MTIME;
-  volatile uint64 *mtimecmp = (volatile uint64 *)LAB2_MTIMECMP;
-  *mtimecmp = *mtime + LAB2_TICK_CYCLES;
+  volatile uint64 *mtime = (volatile uint64 *)CLINT_MTIME;
+  volatile uint64 *mtimecmp = (volatile uint64 *)CLINT_MTIMECMP0;
+  *mtimecmp = *mtime + TIMER_INTERVAL;
   asm volatile("csrw mscratch, %0" : : "r"(timer_scratch) : "memory");
   asm volatile("csrw mtvec, %0" : : "r"(machine_timervec));
   w_mie(M_TIMER_IRQ);
@@ -60,16 +60,6 @@ trapinit(void)
   *(volatile uint *)PLIC_SENABLE(0) = 1U << UART0_IRQ;
   uartenable_rx();
   w_sie(SIE_SEIE | S_SOFTWARE_IRQ);
-}
-
-static void
-fault(const char *mode, uint64 cause)
-{
-  printf("%s trap: scause=0x%lx sepc=0x%lx stval=0x%lx\n",
-         mode, cause, r_sepc(), r_stval());
-  uartflush();
-  for (;;)
-    asm volatile("wfi");
 }
 
 static int
@@ -87,8 +77,10 @@ handle_interrupt(uint64 cause)
   }
   if (cause == IRQ_SUPERVISOR_SOFTWARE) {
     asm volatile("csrc sip, %0" : : "rK"(S_SOFTWARE_IRQ) : "memory");
-    if (++lab2_ticks % LAB2_TICK == 0)
+    if (++lab2_ticks % LAB2_TICK == 0) {
       lab2_timeslices++;
+      return 2; // Timeslice expired
+    }
     return 1;
   }
   return 0;
@@ -97,42 +89,84 @@ handle_interrupt(uint64 cause)
 void
 kerneltrap(void)
 {
+  uint64 sepc = r_sepc();
+  uint64 sstatus = r_sstatus();
   uint64 cause = r_scause();
-  if (!handle_interrupt(cause))
-    fault("kernel", cause);
+
+  if ((sstatus & SSTATUS_SPP) == 0)
+    panic("kerneltrap: not from supervisor mode");
+  if (intr_get())
+    panic("kerneltrap: interrupts enabled");
+
+  int which = handle_interrupt(cause);
+  if (which == 0) {
+    printf("kernel trap: scause=0x%lx sepc=0x%lx stval=0x%lx\n",
+           cause, sepc, r_stval());
+    panic("kerneltrap");
+  }
+
+  // Only yield if running inside a process context (not scheduler idle loop).
+  if (which == 2 && myproc() != 0 && myproc()->state == RUNNING)
+    yield();
+
+  w_sepc(sepc);
+  w_sstatus(sstatus);
 }
 
 void
 usertrapret(void)
 {
+  struct proc *p = myproc();
+
+  // Disable interrupts while updating stvec and trapframe for user mode.
   intr_off();
-  LIVE_FRAME->kernel_satp = 0;
-  LIVE_FRAME->kernel_sp = (uint64)boot_stack_top;
-  LIVE_FRAME->kernel_hartid = 0;
 
-  LIVE_FRAME->kernel_trap = (uint64)usertrap;
+  uint64 trampoline_uservec = TRAMPOLINE + ((uint64)uservec - (uint64)trampoline);
+  w_stvec(trampoline_uservec);
 
-  uint64 status = r_sstatus() & ~SSTATUS_SPP;
-  w_sstatus(status | SSTATUS_SPIE);
-  w_sepc(LIVE_FRAME->epc);
-  w_stvec((uint64)uservec);
+  p->trapframe->kernel_satp = r_satp();
+  p->trapframe->kernel_sp = p->kstack + PGSIZE;
+  p->trapframe->kernel_trap = (uint64)usertrap;
+  p->trapframe->kernel_hartid = r_tp();
+
+  uint64 status = r_sstatus();
+  status &= ~SSTATUS_SPP;
+  status |= SSTATUS_SPIE;
+  w_sstatus(status);
+  w_sepc(p->trapframe->epc);
+
+  uint64 satp = MAKE_SATP(p->pagetable);
+  uint64 trampoline_userret = TRAMPOLINE + ((uint64)userret - (uint64)trampoline);
+  ((void (*)(uint64))trampoline_userret)(satp);
+  __builtin_unreachable();
 }
 
 uint64
 usertrap(void)
 {
+  // Immediately restore kernel trap vector before anything can interrupt.
   w_stvec((uint64)kernelvec);
-  LIVE_FRAME->epc = r_sepc();
+
+  if ((r_sstatus() & SSTATUS_SPP) != 0)
+    panic("usertrap: not from user mode");
+
+  struct proc *p = myproc();
+  p->trapframe->epc = r_sepc();
   uint64 cause = r_scause();
 
   if (cause == USER_ECALL) {
-    LIVE_FRAME->epc += 4;
-    syscall(LIVE_FRAME);
-  } else if (!handle_interrupt(cause)) {
-    fault("user", cause);
+    p->trapframe->epc += 4;
+    syscall(p->trapframe);
+  } else {
+    int which = handle_interrupt(cause);
+    if (which == 0) {
+      printf("usertrap: pid=%d killed, scause=0x%lx sepc=0x%lx stval=0x%lx\n",
+             p->pid, cause, p->trapframe->epc, r_stval());
+      proc_exit(-1);
+    }
+    if (which == 2)
+      yield();
   }
 
-  proc_resume();
   usertrapret();
-  return 0;  // trampoline.S falls through to userret with the Bare satp in a0.
 }

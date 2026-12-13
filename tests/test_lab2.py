@@ -24,7 +24,13 @@ def run_case(qemu, name, kernel, script, trace=None):
     subprocess.run(command, check=True)
     output = log.read_bytes()
     banner = (ROOT / "expect_banner.txt").read_bytes()
-    require(output.startswith(banner + b"sh> "), f"Wrong Lab 1 banner: {log}")
+    require(output.startswith(banner), f"Wrong Lab 1 banner: {log}")
+    tail = output[len(banner):]
+    require(
+        tail.startswith(b"sh> ")
+        or re.match(rb"\nDUMP-PAGETABLE begin\n.*?DUMP-PAGETABLE end\nsh> ", tail, re.S) is not None,
+        f"Unexpected boot output before sh> prompt: {log}",
+    )
     require(b"scause=" not in output, f"Kernel reported a trap: {log}")
     print(f"PASS {name}: exact Banner and UART expectations")
     return output

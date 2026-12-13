@@ -109,27 +109,49 @@ uartenable_rx(void)
 void
 uartintr(void)
 {
+  int got = 0;
   while (UART_REG(LSR) & LSR_RX_READY) {
     char c = UART_REG(RHR);
     if (c == '\r')
       c = '\n';
-    if (console_input_put(&input, c, INPUT_SEMANTICS))
+    if (console_input_put(&input, c, INPUT_SEMANTICS)) {
       consoleputc(c);
+      got = 1;
+    }
   }
+  if (got)
+    wakeup_readers();
 }
 
 int
-consoleread(char *buf, int n)
+console_has_input(void)
 {
-  // Entry is an ecall on hart 0, with SIE cleared by the CPU.
+  return input.ready != 0;
+}
+
+int
+consoleread(pagetable_t pagetable, uint64 dstva, int n)
+{
+  char kbuf[LAB2_BUF_SIZE];
+  int want = n;
+  if (want > (int)sizeof(kbuf))
+    want = (int)sizeof(kbuf);
+
   int copied;
-  while ((copied = console_input_read(&input, buf, n, INPUT_SEMANTICS)) == 0) {
-    // WFI observes locally enabled pending interrupts even with global SIE off.
-    // Keeping SIE off from the empty check through WFI avoids a lost wakeup.
-    asm volatile("wfi" ::: "memory");
-    intr_on();
-    intr_off();
+  while ((copied = console_input_read(&input, kbuf, want, INPUT_SEMANTICS)) == 0) {
+    struct proc *p = myproc();
+    if (p) {
+      p->state = SLEEPING;
+      sched();
+    } else {
+      asm volatile("wfi" ::: "memory");
+      intr_on();
+      intr_off();
+    }
   }
+
+  if (copyout(pagetable, dstva, kbuf, (uint64)copied) < 0)
+    return -1;
   return copied;
 }
 #endif

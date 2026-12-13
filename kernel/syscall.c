@@ -1,35 +1,8 @@
-#include "lab2.h"
-#include "defs.h"
+#include "types.h"
 #include "param.h"
+#include "riscv.h"
 #include "syscall.h"
-
-static int
-sys_read(int fd, uint64 address, int n)
-{
-  if (fd != 0 || n < 0)
-    return -1;
-  if (n == 0)
-    return 0;
-  if (!proc_user_range(address, n))
-    return -1;
-  return consoleread((char *)address, n);
-}
-
-static int
-sys_write(int fd, uint64 address, int n)
-{
-  if ((fd != 1 && fd != 2) || n < 0)
-    return -1;
-  if (n == 0)
-    return 0;
-  if (!proc_user_range(address, n))
-    return -1;
-
-  const char *buf = (const char *)address;
-  for (int i = 0; i < n; i++)
-    consoleputc(buf[i]);
-  return n;
-}
+#include "defs.h"
 
 static uint64
 argaddr(const struct trapframe *frame, int index)
@@ -45,28 +18,60 @@ argint(const struct trapframe *frame, int index)
 }
 
 static int
-argstr(uint64 address, char *buf, uint capacity)
+argstr(pagetable_t pagetable, uint64 address, char *buf, uint capacity)
 {
-  if (!proc_user_range(address, 1))
+  return copyinstr(pagetable, buf, address, capacity);
+}
+
+static int
+sys_read(int fd, uint64 address, int n)
+{
+  if (fd != 0 || n < 0)
+    return -1;
+  if (n == 0)
+    return 0;
+  struct proc *p = myproc();
+  if (uvm_check_access(p->pagetable, address, (uint64)n,
+                       PTE_V | PTE_U | PTE_W) != 0)
+    return -1;
+  return consoleread(p->pagetable, address, n);
+}
+
+static int
+sys_write(int fd, uint64 address, int n)
+{
+  if ((fd != 1 && fd != 2) || n < 0)
+    return -1;
+  if (n == 0)
+    return 0;
+
+  struct proc *p = myproc();
+  if (uvm_check_access(p->pagetable, address, (uint64)n,
+                       PTE_V | PTE_U | PTE_R) != 0)
     return -1;
 
-  const char *source = (const char *)address;
-  for (uint i = 0; i < capacity && i < LAB2_USER_TOP - address; i++) {
-    buf[i] = source[i];
-    if (buf[i] == '\0')
-      return i;
+  char kbuf[128];
+  int total = 0;
+  while (total < n) {
+    int chunk = n - total;
+    if (chunk > (int)sizeof(kbuf))
+      chunk = (int)sizeof(kbuf);
+    if (copyin(p->pagetable, kbuf, address + (uint64)total, (uint64)chunk) < 0)
+      return -1;
+    for (int i = 0; i < chunk; i++)
+      consoleputc(kbuf[i]);
+    total += chunk;
   }
-  return -1;
+  return total;
 }
 
 static int
 sys_exec(uint64 address)
 {
   char name[MAXPATH];
-  int length = argstr(address, name, sizeof(name));
+  int length = argstr(myproc()->pagetable, address, name, sizeof(name));
   if (length < 0)
     return -1;
-  // The supplied gets() retains a terminal newline.
   if (length > 0 && (name[length - 1] == '\n' || name[length - 1] == '\r'))
     name[length - 1] = '\0';
   return proc_exec(name);
@@ -90,15 +95,20 @@ syscall(struct trapframe *frame)
     result = proc_fork();
     break;
   case SYS_exec:
-    result = sys_exec(argaddr(frame, 0));  // argv is unused in Lab 2.
+    result = sys_exec(argaddr(frame, 0));
     break;
   case SYS_wait:
     result = proc_wait(argaddr(frame, 0));
     break;
+  case SYS_sbrk:
+    result = (long)proc_sbrk(argint(frame, 0), argint(frame, 1));
+    break;
   case SYS_exit:
     proc_exit(argint(frame, 0));
-    result = 0;
+    break;
+  case SYS_dumppagetable:
+    result = proc_dump_pagetable(argint(frame, 0));
     break;
   }
-  frame->a0 = result;
+  frame->a0 = (uint64)result;
 }

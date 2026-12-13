@@ -1,3 +1,17 @@
+lab3：三级页表与物理内存管理
+================================
+
+需要 RISC-V ELF 工具链、QEMU、Perl、Python 3 和宿主 C 编译器。
+
+  make -j kernel    # 构建内核与内嵌用户程序（含 ELF 段权限元数据）
+  make qemu         # 启动到 sh>，可运行 hi、badecall、bufstorm、badaccess、memcap、lab3test、dumppagetable、spin
+  make dump         # 启动 QEMU 捕获并校验首次装配后的 DUMP-PAGETABLE 输出（保存至 build/pagetable.dump）
+  make test         # Lab 1 精确输出回归
+  make test-lab2    # Lab 2 输入语义、系统调用与中断回归
+  make test-lab3    # Lab 3 内核自测、保护页/跨页拷贝自测、badaccess、memcap 与重放检查
+
+设计笔记与思考题见 LAB3_DESIGN.md，测试日志在 build/lab3-results/。
+
 lab2：系统调用与中断驱动的控制台
 ================================
 

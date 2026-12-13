@@ -32,6 +32,18 @@ printf_selftest(void)
 }
 #endif
 
+#ifndef LAB1_ONLY
+void
+panic(const char *msg)
+{
+  intr_off();
+  printf("panic: %s\n", msg);
+  uartflush();
+  for (;;)
+    asm volatile("wfi");
+}
+#endif
+
 void
 main(void)
 {
@@ -49,6 +61,15 @@ main(void)
   for (;;)
     asm volatile("wfi");
 #else
-  lab2boot();
+  kinit();
+#ifdef LAB3_KERNEL_SELFTEST
+  lab3_kernel_selftest();
+#endif
+  kvminit();
+  kvminithart();
+  procinit();
+  trapinit();
+  userinit();
+  scheduler();
 #endif
 }

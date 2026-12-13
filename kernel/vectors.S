@@ -1,4 +1,4 @@
-#include "lab2_layout.h"
+#include "defs.h"
 
         .section .text
         .balign 4
@@ -11,11 +11,11 @@ machine_timervec:
         csrr t1, mcause
         li t2, 0x8000000000000007
         bne t1, t2, machine_trap
-        li t1, LAB2_MTIME
+        li t1, CLINT_MTIME
         ld t2, 0(t1)
-        li t1, LAB2_TICK_CYCLES
+        li t1, TIMER_INTERVAL
         add t2, t2, t1
-        li t1, LAB2_MTIMECMP
+        li t1, CLINT_MTIMECMP0
         sd t2, 0(t1)
         csrsi mip, 2             # Notify the delegated S-mode handler (SSIP).
 
